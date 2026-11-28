@@ -209,12 +209,12 @@
   const PAGE_SIZE = 24;
   const TOTAL_PAGES = 5;
   const POOL_TARGET = PAGE_SIZE * TOTAL_PAGES;
-  const CACHE_KEY = 'daily-anime-bgm-v2';
+  const CACHE_KEY = 'daily-anime-bgm-v3';
   const UA = 'daily-anime-prototype/0.2 (https://bgm.tv)';
 
   const $ = (s, r = document) => r.querySelector(s);
 
-  const state = { pages: [], page: 0, byId: new Map(), loading: true, error: null, total: 0 };
+  const state = { pages: [], page: 0, byId: new Map(), loading: true, error: null, total: 0, day: '' };
   let apiBase = null;
 
   /* ---------------- 日期与随机 ---------------- */
@@ -372,16 +372,39 @@
     return KANA.test(s.name || '');
   }
 
+  // 抽样必须完全确定：同一天、任何设备、任何浏览器，拿到的 120 部必须一模一样。
+  // 做法：偏移量只由日期种子决定 → 每页都必须取到（失败就重试，绝不静默跳过）→ 结果按 id 排序后再洗牌
+  const SAMPLE_PAGES = 8;
+  const SAMPLE_SPAN = 29000;   // 固定范围，避免 total 每日漂移把抽样位置带跑
+
+  async function fetchPageStrict(offset) {
+    let lastErr = null;
+    for (let i = 0; i < 3; i++) {
+      try {
+        const list = await browsePage(offset);
+        if (list.length) return list;
+        lastErr = new Error('返回空页');
+      } catch (e) { lastErr = e; }
+      await new Promise((r) => setTimeout(r, 500 * (i + 1)));
+    }
+    throw new Error('取页失败：' + (lastErr ? lastErr.message : '未知'));
+  }
+
   async function fetchPool() {
     const total = await getTotal();
     state.total = total;
 
     const rand = mulberry32(hashSeed(dayKey() + ':pool'));
-    const span = Math.max(1, total - 100);
+    const span = Math.min(SAMPLE_SPAN, Math.max(1, total - 100));
+    const offsets = [];
+    for (let i = 0; i < SAMPLE_PAGES; i++) offsets.push(Math.floor(rand() * span));
+
+    // 八页全部取到才算数——少一页就会变成另一份片单
+    const pages = await Promise.all(offsets.map((o) => fetchPageStrict(o)));
+
     const seen = new Set();
     const pool = [];
-
-    const take = (list) => {
+    for (const list of pages) {
       for (const s of list) {
         if (!s || !s.id || seen.has(s.id)) continue;
         seen.add(s.id);
@@ -393,17 +416,12 @@
         if (!item.name) continue;
         pool.push(item);
       }
-    };
-
-    // 每波 6 页 × 100 条，够 120 条就停
-    for (let wave = 0; wave < 4 && pool.length < POOL_TARGET; wave++) {
-      const offsets = [];
-      for (let i = 0; i < 6; i++) offsets.push(Math.floor(rand() * span));
-      const lists = await Promise.all(offsets.map((o) => browsePage(o).catch(() => [])));
-      lists.forEach(take);
     }
 
     if (pool.length < PAGE_SIZE) throw new Error('Bangumi 返回的作品不足，稍后再试');
+
+    // 固定顺序：消除「哪个请求先返回」带来的差异
+    pool.sort((a, b) => a.id - b.id);
 
     // 用「每日放送」标出正在连载的作品
     try {
@@ -651,6 +669,8 @@
 
   /* ---------------- 倒计时 ---------------- */
   function tickCountdown() {
+    // 跨天就重拉：页面开着过夜、或切后台隔天再回来，都能自动换成新片单
+    if (state.day && state.day !== dayKey() && !state.loading) { boot(); return; }
     const now = new Date();
     const next = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 0, 0);
     const ms = next - now;
@@ -671,6 +691,7 @@
       state.pages = [];
       for (let i = 0; i < ordered.length; i += PAGE_SIZE) state.pages.push(ordered.slice(i, i + PAGE_SIZE));
       state.loading = false;
+      state.day = dayKey();
       renderState(); renderGrid(); renderPager(); updateHeadlineCount();
     } catch (err) {
       state.loading = false;
@@ -685,6 +706,9 @@
   });
   $('#sheet').addEventListener('click', (e) => { if (e.target.id === 'sheet') closeDetail(); });
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDetail(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') tickCountdown();
+  });
 
   tickCountdown();
   setInterval(tickCountdown, 1000);
